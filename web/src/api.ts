@@ -8,6 +8,13 @@ import type {
   AiChatThreadSnapshot,
   Attachment,
   Comment,
+  ContextBrief,
+  ContextCreateInput,
+  ContextEntry,
+  ContextListFilters,
+  ContextListResponse,
+  ContextRevision,
+  ContextPatchInput,
   DevelopmentScan,
   HostContext,
   IssueRelationType,
@@ -116,6 +123,99 @@ export async function getTaskboardRevision(
 ): Promise<{ changed: boolean; revision: number }> {
   const query = new URLSearchParams({ since: String(since) });
   return request<{ changed: boolean; revision: number }>(`/api/revisions?${query}`, { signal });
+}
+
+function contextQuery(filters: ContextListFilters = {}): string {
+  const query = new URLSearchParams();
+  if (filters.query?.trim()) query.set("query", filters.query.trim());
+  if (filters.kind) query.set("kind", filters.kind);
+  if (filters.tag?.trim()) query.set("tag", filters.tag.trim());
+  if (filters.pinned !== undefined && filters.pinned !== null) query.set("pinned", String(filters.pinned));
+  if (filters.archived) query.set("archived", filters.archived);
+  if (filters.limit !== undefined) query.set("limit", String(filters.limit));
+  if (filters.cursor) query.set("cursor", filters.cursor);
+  return query.size ? `?${query.toString()}` : "";
+}
+
+export async function listProjectContext(
+  projectId: string,
+  filters: ContextListFilters = {},
+  signal?: AbortSignal,
+): Promise<ContextListResponse> {
+  return request<ContextListResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/context${contextQuery(filters)}`,
+    { signal },
+  );
+}
+
+export async function getProjectContextBrief(
+  projectId: string,
+  maxChars = 12000,
+  signal?: AbortSignal,
+): Promise<ContextBrief> {
+  const query = new URLSearchParams({ maxChars: String(maxChars) });
+  const data = await request<{ brief: ContextBrief }>(
+    `/api/projects/${encodeURIComponent(projectId)}/context/brief?${query}`,
+    { signal },
+  );
+  return data.brief;
+}
+
+export async function getProjectContext(
+  entryId: string,
+  signal?: AbortSignal,
+): Promise<ContextEntry> {
+  const data = await request<{ entry: ContextEntry }>(`/api/context/${encodeURIComponent(entryId)}`, { signal });
+  return data.entry;
+}
+
+export async function createProjectContext(
+  projectId: string,
+  input: ContextCreateInput,
+): Promise<ContextEntry> {
+  const data = await request<{ entry: ContextEntry }>(
+    `/api/projects/${encodeURIComponent(projectId)}/context`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  return data.entry;
+}
+
+export async function updateProjectContext(
+  entry: ContextEntry,
+  input: Omit<ContextPatchInput, "version">,
+): Promise<ContextEntry> {
+  const data = await request<{ entry: ContextEntry }>(
+    `/api/context/${encodeURIComponent(entry.id)}`,
+    { method: "PATCH", body: JSON.stringify({ version: entry.version, ...input }) },
+  );
+  return data.entry;
+}
+
+export async function archiveProjectContext(entry: ContextEntry): Promise<ContextEntry> {
+  const data = await request<{ entry: ContextEntry }>(
+    `/api/context/${encodeURIComponent(entry.id)}/archive`,
+    { method: "POST", body: JSON.stringify({ version: entry.version }) },
+  );
+  return data.entry;
+}
+
+export async function restoreProjectContext(entry: ContextEntry): Promise<ContextEntry> {
+  const data = await request<{ entry: ContextEntry }>(
+    `/api/context/${encodeURIComponent(entry.id)}/restore`,
+    { method: "POST", body: JSON.stringify({ version: entry.version }) },
+  );
+  return data.entry;
+}
+
+export async function listProjectContextRevisions(
+  entryId: string,
+  signal?: AbortSignal,
+): Promise<ContextRevision[]> {
+  const data = await request<{ revisions: ContextRevision[] }>(
+    `/api/context/${encodeURIComponent(entryId)}/revisions`,
+    { signal },
+  );
+  return data.revisions;
 }
 
 export async function getHostRuntime(signal?: AbortSignal): Promise<HostContext | null> {

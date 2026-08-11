@@ -189,6 +189,60 @@ npm run taskctl -- issue create \
 
 如需在 shell 中直接使用 `taskctl`，可运行 `npm link`。`CODEX_TASKBOARD_URL` 可让 CLI 连接另一台本地或局域网服务。云端部署通过本地 companion 和 `taskctl cloud login` 配置。
 
+## QM Lite 项目共享上下文
+
+项目 Context 是可安装 Codex 插件提供的共享工作记忆。它只保存项目级
+Markdown 记录，不同步任何 Codex 原生会话或设备执行环境。
+
+### 本地插件安装
+
+在仓库根目录验证插件结构，并用当前 Codex CLI 注册本地 marketplace：
+
+```bash
+npm run plugin:validate
+codex plugin marketplace add .
+codex plugin list --available
+codex plugin add dashi-taskboard@dashi-taskboard-local
+```
+
+插件运行 `taskboard-context-mcp` stdio Server；Server 只访问本机 companion
+的 HTTP API。若 companion 不在默认端口，设置 `CODEX_TASKBOARD_URL` 为
+loopback 地址。不要把该变量指向云端 Worker，云端认证和设备路径映射应由
+companion 处理。
+
+### 两台设备连接同一项目
+
+1. Owner 按 [Cloud collaboration](docs/cloud-collaboration.md) 部署 Worker、D1
+   和私有 R2，并通过 Wrangler secret 设置 `TASKBOARD_SHARED_SECRET`。
+2. 两台设备分别执行 `taskctl cloud login`，只在私有提示中输入共享密码；
+   Basic username 只作为显示归属，不是可靠身份或 RBAC。
+3. 两台设备为相同项目 ID 分别执行 `taskctl project map PROJECT_ID
+   --workspace-path <本机绝对 checkout 路径>`。路径只保存在本机 companion，
+   不会上云。
+4. 各设备启动 `CODEX_TASKBOARD_HOST=127.0.0.1 npm start`，然后打开插件或
+   Context 页面。设备 A 发布 decision 后，设备 B 可通过
+   `taskboard_context_brief` / `taskboard_context_search` 读取。
+
+云端请求失败会显示 `REMOTE_UNAVAILABLE`、认证错误或上游状态码；不会回退
+本地 SQLite，也不会同时写两处。局域网模式无认证，只有在受信网络中使用，
+不要直接暴露到公网。
+
+### 故障排查
+
+- `PROJECT_NOT_FOUND`：检查两台设备的 project ID 和本地 `project map`，不要
+  用路径作为项目 ID。
+- `VERSION_CONFLICT`：重新读取条目和 revision，保留用户草稿后用最新
+  version 重试。
+- `UNAUTHORIZED`：重新运行 `taskctl cloud login`；不要把密码写进命令、
+  `.dev.vars`、日志或 Context 正文。
+- `REMOTE_UNAVAILABLE`：检查 Worker URL、Basic secret 和网络；确认 companion
+  仍在 loopback 运行。系统不会偷偷使用旧的本地副本。
+- `npm run cloud:migrate` 可重复执行；本阶段新增迁移文件是
+  `0006_project_context.sql`，因为 `0002` 至 `0005` 已被既有 schema 使用。
+
+CDP 注入仍可作为旧版界面兼容入口，但不代表官方插件接入，也不共享 Codex
+会话。官方能力边界是 `.codex-plugin/plugin.json`、Skill 和 stdio MCP。
+
 ## 安装 Codex Skill
 
 把 `skills/manage-taskboard` 复制或链接到 Codex Skills 目录，然后新建 Codex 任务：

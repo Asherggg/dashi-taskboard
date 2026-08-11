@@ -53,6 +53,7 @@ import {
 import { BoardColumn, STATUS_DETAILS } from "./components/BoardColumn";
 import { AiChat, type AiChatOpenThreadRequest } from "./components/AiChat";
 import { DashboardView } from "./components/DashboardView";
+import { ContextView } from "./components/ContextView";
 import { IssueListView } from "./components/IssueListView";
 import { OtherTasksPanel } from "./components/OtherTasksPanel";
 import {
@@ -117,7 +118,7 @@ import { createRevisionPoller, getRevisionPollingInterval } from "./revisionPoll
 
 type ConnectionState = "connecting" | "live" | "reconnecting";
 type Theme = "light" | "dark";
-type BoardView = "dashboard" | "issues" | "list" | "gantt" | "workflow";
+type BoardView = "dashboard" | "issues" | "list" | "gantt" | "workflow" | "context";
 type GanttZoom = "day" | "week" | "month";
 const SHOW_WORKFLOW_BOARD_ENTRY = false;
 const GANTT_ZOOM_OPTIONS: GanttZoom[] = ["day", "week", "month"];
@@ -257,7 +258,7 @@ function readIssueActivityKeys(storageKey: string): Record<string, string> {
 
 function readProjectBoardView(projectId: string): BoardView {
   const view = taskboardStorage.getItem(`${PROJECT_VIEW_KEY_PREFIX}${projectId}`);
-  return view === "dashboard" || view === "list" || view === "gantt" || view === "issues"
+  return view === "dashboard" || view === "list" || view === "gantt" || view === "issues" || view === "context"
     ? view
     : "issues";
 }
@@ -288,6 +289,11 @@ const EVENT_NAMES = [
   "attachment.deleted",
   "project.created",
   "workflow.updated",
+  "context.created",
+  "context.replayed",
+  "context.updated",
+  "context.archived",
+  "context.restored",
 ] as const;
 
 function isTheme(value: unknown): value is Theme {
@@ -463,6 +469,7 @@ interface LocalRealtimeSyncProps {
   setConnection: Dispatch<SetStateAction<ConnectionState>>;
   setCommentsRevision: Dispatch<SetStateAction<number>>;
   setAttachmentsRevision: Dispatch<SetStateAction<number>>;
+  setContextRevision: Dispatch<SetStateAction<number>>;
 }
 
 function LocalRealtimeSync({
@@ -474,6 +481,7 @@ function LocalRealtimeSync({
   setConnection,
   setCommentsRevision,
   setAttachmentsRevision,
+  setContextRevision,
 }: LocalRealtimeSyncProps) {
   useEffect(() => {
     const source = new EventSource(resolveTaskboardUrl("/api/events"));
@@ -511,6 +519,10 @@ function LocalRealtimeSync({
       }
       if (event.type.startsWith("task.")) {
         scheduleRefresh({ projects: true, tasks: affectsSelectedProject });
+        return;
+      }
+      if (event.type.startsWith("context.")) {
+        if (affectsSelectedProject) setContextRevision((current) => current + 1);
         return;
       }
       if (!affectsSelectedProject) return;
@@ -558,6 +570,7 @@ function LocalRealtimeSync({
     selectedProjectId,
     setAttachmentsRevision,
     setCommentsRevision,
+    setContextRevision,
     setConnection,
   ]);
 
@@ -621,6 +634,7 @@ export function App() {
   );
   const [commentsRevision, setCommentsRevision] = useState(0);
   const [attachmentsRevision, setAttachmentsRevision] = useState(0);
+  const [contextRevision, setContextRevision] = useState(0);
   const [workflowRevision, setWorkflowRevision] = useState(0);
   const [workflowOptions, setWorkflowOptions] = useState<WorkflowOption[]>(DEFAULT_WORKFLOW_OPTIONS);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -1482,6 +1496,7 @@ export function App() {
         setWorkflowRevision((current) => current + 1);
         setCommentsRevision((current) => current + 1);
         setAttachmentsRevision((current) => current + 1);
+        setContextRevision((current) => current + 1);
       },
     });
     poller.start();
@@ -1559,6 +1574,7 @@ export function App() {
         && !event.ctrlKey
         && selectedProjectId
         && boardView !== "workflow"
+        && boardView !== "context"
       ) {
         event.preventDefault();
         setEditor({ task: null, status: "todo" });
@@ -2237,6 +2253,7 @@ export function App() {
           setConnection={setConnection}
           setCommentsRevision={setCommentsRevision}
           setAttachmentsRevision={setAttachmentsRevision}
+          setContextRevision={setContextRevision}
         />
       )}
       {!embedded && (
@@ -2373,7 +2390,7 @@ export function App() {
                 onChange={(options) => void saveProjectAutomation(options)}
               />
             )}
-            {selectedProjectId && boardView !== "workflow" && (
+            {selectedProjectId && boardView !== "workflow" && boardView !== "context" && (
               <button
                 className="icon-button header-create-button"
                 type="button"
@@ -2431,6 +2448,14 @@ export function App() {
                 节点模式
               </button>
             )}
+            <button
+              className={`view-tab${boardView === "context" ? " active" : ""}`}
+              type="button"
+              aria-pressed={boardView === "context"}
+              onClick={() => selectBoardView("context")}
+            >
+              共享上下文
+            </button>
           </div>
           {(boardView === "issues" || boardView === "list" || boardView === "gantt") && <div className="toolbar-tools">
             <label className={`search-field${search ? " has-value" : ""}`} title="搜索议题 (/)" >
@@ -2534,6 +2559,13 @@ export function App() {
             onCopy={(text, message) => void copyText(text, message)}
             openingThread={openingThreadTaskId === detailTask.id}
             onError={setActionError}
+          />
+        ) : boardView === "context" ? (
+          <ContextView
+            key={selectedProjectId}
+            projectId={selectedProjectId}
+            revision={contextRevision}
+            onChanged={() => setContextRevision((current) => current + 1)}
           />
         ) : boardView === "dashboard" ? (
           <DashboardView

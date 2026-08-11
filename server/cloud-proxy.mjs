@@ -61,8 +61,13 @@ async function prepareRequest(request, { assertTaskProjectMoveAllowed } = {}) {
   );
   const isWorkflowMutation = request.method === "PUT"
     && /^\/api\/projects\/[^/]+\/workflow-workspace$/.test(url.pathname);
+  const isContextMutation = (
+    (request.method === "POST" && /^\/api\/projects\/[^/]+\/context$/.test(url.pathname))
+    || (request.method === "PATCH" && /^\/api\/context\/[^/]+$/.test(url.pathname))
+    || (request.method === "POST" && /^\/api\/context\/[^/]+\/(?:archive|restore)$/.test(url.pathname))
+  );
 
-  if (isJson && (isProjectCreate || isTaskMutation || isWorkflowMutation)) {
+  if (isJson && (isProjectCreate || isTaskMutation || isWorkflowMutation || isContextMutation)) {
     let payload;
     try {
       payload = await request.clone().json();

@@ -17,6 +17,12 @@ import {
 } from "../shared/domain.mjs";
 import { resolveCodexExecutable } from "../shared/codex-executable.mjs";
 import { withoutTaskboardLauncherEnvironment } from "../shared/codex-environment.mjs";
+import {
+  ContextValidationError,
+  parseContextCreate,
+  parseContextPatch,
+  parseContextQuery,
+} from "../shared/project-context.mjs";
 import { normalizeWorkflowSnapshot } from "../shared/workflow-control-flow.mjs";
 import { AiChatService } from "./ai-chat.mjs";
 import { resolveAiWorkspace, resolveMappedAiWorkspace } from "./ai-chat-catalog.mjs";
@@ -644,6 +650,15 @@ function parseArchive(body) {
   assertPlainObject(body);
   assertAllowedKeys(body, new Set(["version", "threadId"]));
   return { version: parseVersion(body.version), threadId: parseThreadId(body.threadId) };
+}
+
+function parseContextVersionMutation(body) {
+  assertPlainObject(body);
+  assertAllowedKeys(body, new Set(["version", "idempotencyKey"]));
+  const idempotencyKey = body.idempotencyKey === undefined
+    ? undefined
+    : stringField(body.idempotencyKey, "idempotencyKey", { required: true, maxLength: 256 });
+  return { version: parseVersion(body.version), idempotencyKey };
 }
 
 function parseIssueRelationType(value) {
@@ -2018,6 +2033,21 @@ export function createTaskboardServer(options = {}) {
         }
       }
 
+      if (pathname === "/api/revisions") {
+        if (request.method !== "GET") return methodNotAllowed(response, ["GET"]);
+        assertAllowedQuery(url.searchParams, new Set(["since"]), "GET /api/revisions");
+        const rawSince = url.searchParams.get("since");
+        if (rawSince === null || !/^\d+$/.test(rawSince)) {
+          throw new ApiError(400, "INVALID_QUERY_PARAMETER", "'since' must be a non-negative integer");
+        }
+        const since = Number(rawSince);
+        if (!Number.isSafeInteger(since)) {
+          throw new ApiError(400, "INVALID_QUERY_PARAMETER", "'since' must be a non-negative integer");
+        }
+        const revision = database.getRevision();
+        return sendJson(response, 200, { changed: revision > since, revision });
+      }
+
       if (pathname === "/api/projects") {
         if (request.method === "GET") {
           if ([...url.searchParams.keys()].length > 0) {
@@ -2037,6 +2067,74 @@ export function createTaskboardServer(options = {}) {
           return sendJson(response, 201, { project });
         }
         return methodNotAllowed(response, ["GET", "POST"]);
+      }
+
+      const projectContextRoute = pathname.match(/^\/api\/projects\/([^/]+)\/context(?:\/(brief))?$/);
+      if (projectContextRoute) {
+        const projectId = decodeRouteSegment(projectContextRoute[1], "Project id");
+        validateProjectId(projectId);
+        if (projectContextRoute[2] === "brief") {
+          if (request.method !== "GET") return methodNotAllowed(response, ["GET"]);
+          assertAllowedQuery(url.searchParams, new Set(["maxChars"]), "GET /api/projects/:projectId/context/brief");
+          const filters = parseContextQuery(url.searchParams);
+          return sendJson(response, 200, { brief: database.getProjectContextBrief(projectId, filters.maxChars) });
+        }
+        if (request.method === "GET") {
+          return sendJson(response, 200, database.listProjectContext(projectId, parseContextQuery(url.searchParams)));
+        }
+        if (request.method === "POST") {
+          assertNoQuery(url.searchParams, "POST /api/projects/:projectId/context");
+          const result = database.createProjectContext(
+            projectId,
+            parseContextCreate(await readJson(request)),
+            actorFromRequest(request),
+          );
+          events.emit(result.replay ? "context.replayed" : "context.created", { projectId: result.entry.projectId, entry: result.entry });
+          return sendJson(response, result.replay ? 200 : 201, { entry: result.entry });
+        }
+        return methodNotAllowed(response, ["GET", "POST"]);
+      }
+
+      const contextRevisionsRoute = pathname.match(/^\/api\/context\/([^/]+)\/revisions$/);
+      if (contextRevisionsRoute) {
+        if (request.method !== "GET") return methodNotAllowed(response, ["GET"]);
+        assertNoQuery(url.searchParams, "GET /api/context/:id/revisions");
+        const id = decodeRouteSegment(contextRevisionsRoute[1], "Context id");
+        return sendJson(response, 200, { revisions: database.listProjectContextRevisions(id) });
+      }
+
+      const contextRoute = pathname.match(/^\/api\/context\/([^/]+)(?:\/(archive|restore))?$/);
+      if (contextRoute) {
+        const id = decodeRouteSegment(contextRoute[1], "Context id");
+        const action = contextRoute[2];
+        assertNoQuery(url.searchParams, "Context routes");
+        if (!action && request.method === "GET") {
+          const entry = database.getProjectContext(id);
+          if (!entry) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+          return sendJson(response, 200, { entry });
+        }
+        if (!action && request.method === "PATCH") {
+          const entry = database.updateProjectContext(
+            id,
+            parseContextPatch(await readJson(request)),
+            actorFromRequest(request),
+          );
+          events.emit("context.updated", { projectId: entry.projectId, entry });
+          return sendJson(response, 200, { entry });
+        }
+        if (action && request.method === "POST") {
+          const input = parseContextVersionMutation(await readJson(request));
+          const entry = database.archiveProjectContext(
+            id,
+            input.version,
+            actorFromRequest(request),
+            action === "archive",
+            input.idempotencyKey,
+          );
+          events.emit(action === "archive" ? "context.archived" : "context.restored", { projectId: entry.projectId, entry });
+          return sendJson(response, 200, { entry });
+        }
+        return methodNotAllowed(response, action ? ["POST"] : ["GET", "PATCH"]);
       }
 
       const projectRoute = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -2533,7 +2631,7 @@ export function createTaskboardServer(options = {}) {
         response.destroy(error);
         return;
       }
-      if (error instanceof ApiError) {
+      if (error instanceof ApiError || error instanceof ContextValidationError) {
         const payload = { error: { code: error.code, message: error.message } };
         if (error.details !== undefined) payload.error.details = error.details;
         sendJson(response, error.status, payload);

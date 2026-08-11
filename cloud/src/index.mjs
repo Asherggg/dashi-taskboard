@@ -1,4 +1,16 @@
 import { normalizeWorkflowSnapshot } from "../../shared/workflow-control-flow.mjs";
+import {
+  buildContextBrief,
+  ContextValidationError,
+  contextCanonicalInput,
+  contextFromRow,
+  decodeContextCursor,
+  encodeContextCursor,
+  parseContextCreate,
+  parseContextPatch,
+  parseContextQuery,
+  revisionFromRow,
+} from "../../shared/project-context.mjs";
 
 const JSON_BODY_LIMIT = 1024 * 1024;
 const ATTACHMENT_BODY_LIMIT = 25 * 1024 * 1024;
@@ -297,6 +309,12 @@ function projectPrefix(projectId) {
 
 function now() {
   return new Date().toISOString();
+}
+
+function mutationCanonical(operation, input) {
+  const payload = { ...input };
+  delete payload.idempotencyKey;
+  return JSON.stringify({ operation, input: payload });
 }
 
 function uuid() {
@@ -2297,6 +2315,272 @@ function decodePathPart(value, label) {
   return decoded;
 }
 
+async function requireContextProject(env, projectId) {
+  const row = await env.DB.prepare("SELECT id FROM projects WHERE id = ?").bind(projectId).first();
+  if (!row) throw new ApiError(404, "PROJECT_NOT_FOUND", `Project '${projectId}' does not exist`);
+}
+
+async function getContextRow(env, id) {
+  return env.DB.prepare("SELECT * FROM project_context_entries WHERE id = ?").bind(id).first();
+}
+
+async function getContext(env, id) {
+  const row = await getContextRow(env, id);
+  return row ? contextFromRow(row) : null;
+}
+
+async function getContextByIdempotency(env, projectId, key) {
+  if (!key) return null;
+  const row = await env.DB.prepare(
+    "SELECT * FROM project_context_entries WHERE project_id = ? AND idempotency_key = ?",
+  ).bind(projectId, key).first();
+  return row ? contextFromRow(row) : null;
+}
+
+async function getContextMutation(env, projectId, key) {
+  if (!key) return null;
+  return env.DB.prepare(`
+    SELECT * FROM project_context_mutations WHERE project_id = ? AND idempotency_key = ?
+  `).bind(projectId, key).first();
+}
+
+function mutationReplay(mutation, operation, input) {
+  if (!mutation) return null;
+  if (mutation.operation !== operation || mutation.request_json !== mutationCanonical(operation, input)) {
+    throw new ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key was already used for a different context mutation", { entryId: mutation.entry_id });
+  }
+  try {
+    const entry = JSON.parse(mutation.response_json);
+    return entry?.id ? { entry, replay: true } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function listProjectContext(env, projectId, filters) {
+  await requireContextProject(env, projectId);
+  const where = ["project_id = ?"];
+  const values = [projectId];
+  if (filters.archived === "false") where.push("archived_at IS NULL");
+  if (filters.archived === "true") where.push("archived_at IS NOT NULL");
+  if (filters.kind) { where.push("kind = ?"); values.push(filters.kind); }
+  if (filters.pinned !== null) { where.push("pinned = ?"); values.push(filters.pinned ? 1 : 0); }
+  if (filters.tag) { where.push("EXISTS (SELECT 1 FROM json_each(project_context_entries.tags) WHERE json_each.value = ?)"); values.push(filters.tag); }
+  if (filters.query) {
+    where.push("(lower(title) LIKE lower(?) OR lower(body) LIKE lower(?) OR lower(tags) LIKE lower(?))");
+    const query = `%${filters.query}%`;
+    values.push(query, query, query);
+  }
+  const after = decodeContextCursor(filters, filters.cursor);
+  if (after) {
+    where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+    values.push(after.updatedAt, after.updatedAt, after.id);
+  }
+  const rows = await all(env.DB.prepare(`
+    SELECT * FROM project_context_entries
+    WHERE ${where.join(" AND ")}
+    ORDER BY updated_at DESC, id DESC
+    LIMIT ?
+  `).bind(...values, filters.limit + 1));
+  const hasMore = rows.length > filters.limit;
+  const entries = rows.slice(0, filters.limit).map(contextFromRow);
+  return { entries, nextCursor: hasMore ? encodeContextCursor(filters, entries.at(-1)) : null };
+}
+
+async function listActiveProjectContextForBrief(env, projectId) {
+  await requireContextProject(env, projectId);
+  const rows = await all(env.DB.prepare(`
+    SELECT * FROM project_context_entries
+    WHERE project_id = ? AND archived_at IS NULL
+    ORDER BY updated_at DESC, id DESC
+  `).bind(projectId));
+  return rows.map(contextFromRow);
+}
+
+async function createProjectContext(env, projectId, input, actor) {
+  await requireContextProject(env, projectId);
+  const mutation = mutationReplay(await getContextMutation(env, projectId, input.idempotencyKey), "create", input);
+  if (mutation) return mutation;
+  const existing = await getContextByIdempotency(env, projectId, input.idempotencyKey);
+  if (existing) {
+    if (contextCanonicalInput(existing) !== contextCanonicalInput(input)) {
+      throw new ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key was already used for a different context entry", { entryId: existing.id });
+    }
+    return { entry: existing, replay: true };
+  }
+  const id = uuid();
+  const timestamp = now();
+  const entry = {
+    id,
+    projectId,
+    kind: input.kind,
+    title: input.title,
+    body: input.body,
+    tags: input.tags,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    sourceThreadId: input.sourceThreadId,
+    authorType: actor.type,
+    authorId: actor.id,
+    authorName: actor.name,
+    pinned: input.pinned,
+    archivedAt: null,
+    version: 1,
+    idempotencyKey: input.idempotencyKey,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const statements = [
+    env.DB.prepare(`
+      INSERT INTO project_context_entries (
+        id, project_id, kind, title, body, tags, source_type, source_id, source_thread_id,
+        author_type, author_id, author_name, pinned, archived_at, version, idempotency_key,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?)
+    `).bind(
+      id, projectId, input.kind, input.title, input.body, JSON.stringify(input.tags), input.sourceType,
+      input.sourceId, input.sourceThreadId, actor.type, actor.id, actor.name, input.pinned ? 1 : 0,
+      input.idempotencyKey, timestamp, timestamp,
+    ),
+    env.DB.prepare(`
+      INSERT INTO project_context_revisions (id, entry_id, version, kind, title, body, tags, author_id, author_name, created_at)
+      VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(uuid(), id, input.kind, input.title, input.body, JSON.stringify(input.tags), actor.id, actor.name, timestamp),
+  ];
+  if (input.idempotencyKey) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO project_context_mutations (
+        project_id, idempotency_key, operation, request_json, entry_id, response_json, created_at
+      ) VALUES (?, ?, 'create', ?, ?, ?, ?)
+    `).bind(projectId, input.idempotencyKey, mutationCanonical("create", input), id, JSON.stringify(entry), timestamp));
+  }
+  try {
+    await env.DB.batch(statements);
+  } catch (error) {
+    if (String(error?.message ?? error).includes("UNIQUE constraint failed")) {
+      const replay = mutationReplay(await getContextMutation(env, projectId, input.idempotencyKey), "create", input);
+      if (replay) return replay;
+      const raced = await getContextByIdempotency(env, projectId, input.idempotencyKey);
+      if (raced && contextCanonicalInput(raced) === contextCanonicalInput(input)) return { entry: raced, replay: true };
+    }
+    throw error;
+  }
+  return { entry, replay: false };
+}
+
+async function updateProjectContext(env, id, input, actor) {
+  const current = await getContext(env, id);
+  if (!current) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+  const replay = mutationReplay(await getContextMutation(env, current.projectId, input.idempotencyKey), "update", input);
+  if (replay) return replay.entry;
+  if (current.version !== input.version) throw new ApiError(409, "VERSION_CONFLICT", "Context was changed by another client", { expectedVersion: input.version, actualVersion: current.version });
+  const timestamp = now();
+  const assignments = [];
+  const values = [];
+  const map = { kind: "kind", title: "title", body: "body", sourceType: "source_type", sourceId: "source_id", sourceThreadId: "source_thread_id", pinned: "pinned" };
+  for (const [key, column] of Object.entries(map)) {
+    if (input[key] === undefined) continue;
+    assignments.push(`${column} = ?`);
+    values.push(key === "pinned" ? (input[key] ? 1 : 0) : input[key]);
+  }
+  if (input.tags !== undefined) { assignments.push("tags = ?"); values.push(JSON.stringify(input.tags)); }
+  assignments.push("author_type = ?", "author_id = ?", "author_name = ?", "version = version + 1", "updated_at = ?");
+  values.push(actor.type, actor.id, actor.name, timestamp, id, input.version);
+  const next = {
+    ...current,
+    ...(input.kind === undefined ? {} : { kind: input.kind }),
+    ...(input.title === undefined ? {} : { title: input.title }),
+    ...(input.body === undefined ? {} : { body: input.body }),
+    ...(input.tags === undefined ? {} : { tags: input.tags }),
+    ...(input.sourceType === undefined ? {} : { sourceType: input.sourceType }),
+    ...(input.sourceId === undefined ? {} : { sourceId: input.sourceId }),
+    ...(input.sourceThreadId === undefined ? {} : { sourceThreadId: input.sourceThreadId }),
+    ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
+    authorType: actor.type,
+    authorId: actor.id,
+    authorName: actor.name,
+    version: current.version + 1,
+    updatedAt: timestamp,
+  };
+  const statements = [
+    env.DB.prepare(`UPDATE project_context_entries SET ${assignments.join(", ")} WHERE id = ? AND version = ?`).bind(...values),
+    env.DB.prepare(`
+      INSERT INTO project_context_revisions (id, entry_id, version, kind, title, body, tags, author_id, author_name, created_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE changes() = 1
+    `).bind(uuid(), id, next.version, next.kind, next.title, next.body, JSON.stringify(next.tags), actor.id, actor.name, timestamp),
+  ];
+  if (input.idempotencyKey) statements.push(env.DB.prepare(`
+    INSERT INTO project_context_mutations (
+      project_id, idempotency_key, operation, request_json, entry_id, response_json, created_at
+    )
+    SELECT ?, ?, 'update', ?, ?, ?, ?
+    WHERE changes() = 1
+  `).bind(current.projectId, input.idempotencyKey, mutationCanonical("update", input), id, JSON.stringify(next), timestamp));
+  try {
+    const results = await env.DB.batch(statements);
+    if (!changed(results[0])) {
+      const latest = await getContext(env, id);
+      if (!latest) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+      throw new ApiError(409, "VERSION_CONFLICT", "Context was changed by another client", { expectedVersion: input.version, actualVersion: latest.version });
+    }
+  } catch (error) {
+    if (String(error?.message ?? error).includes("UNIQUE constraint failed")) {
+      const raced = mutationReplay(await getContextMutation(env, current.projectId, input.idempotencyKey), "update", input);
+      if (raced) return raced.entry;
+    }
+    throw error;
+  }
+  return next;
+}
+
+async function archiveProjectContext(env, id, version, actor, archived, idempotencyKey) {
+  const current = await getContext(env, id);
+  if (!current) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+  const input = { version, idempotencyKey };
+  const replay = mutationReplay(await getContextMutation(env, current.projectId, idempotencyKey), archived ? "archive" : "restore", input);
+  if (replay) return replay.entry;
+  if (current.version !== version) throw new ApiError(409, "VERSION_CONFLICT", "Context was changed by another client", { expectedVersion: version, actualVersion: current.version });
+  const timestamp = now();
+  const next = {
+    ...current,
+    archivedAt: archived ? timestamp : null,
+    authorType: actor.type,
+    authorId: actor.id,
+    authorName: actor.name,
+    version: current.version + 1,
+    updatedAt: timestamp,
+  };
+  const statements = [env.DB.prepare(`
+    UPDATE project_context_entries SET archived_at = ?, version = version + 1, updated_at = ?, author_type = ?, author_id = ?, author_name = ?
+    WHERE id = ? AND version = ?
+  `).bind(archived ? timestamp : null, timestamp, actor.type, actor.id, actor.name, id, version), env.DB.prepare(`
+    INSERT INTO project_context_revisions (id, entry_id, version, kind, title, body, tags, author_id, author_name, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(uuid(), id, next.version, next.kind, next.title, next.body, JSON.stringify(next.tags), actor.id, actor.name, timestamp)];
+  if (idempotencyKey) statements.push(env.DB.prepare(`
+    INSERT INTO project_context_mutations (
+      project_id, idempotency_key, operation, request_json, entry_id, response_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(current.projectId, idempotencyKey, archived ? "archive" : "restore", mutationCanonical(archived ? "archive" : "restore", input), id, JSON.stringify(next), timestamp));
+  try {
+    const results = await env.DB.batch(statements);
+    if (!changed(results[0])) throw new ApiError(409, "VERSION_CONFLICT", "Context was changed by another client", { expectedVersion: version, actualVersion: (await getContext(env, id))?.version });
+  } catch (error) {
+    if (String(error?.message ?? error).includes("UNIQUE constraint failed")) {
+      const raced = mutationReplay(await getContextMutation(env, current.projectId, idempotencyKey), archived ? "archive" : "restore", input);
+      if (raced) return raced.entry;
+    }
+    throw error;
+  }
+  return next;
+}
+
+async function listContextRevisions(env, id) {
+  if (!await getContext(env, id)) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+  return (await all(env.DB.prepare("SELECT * FROM project_context_revisions WHERE entry_id = ? ORDER BY version DESC, id DESC").bind(id))).map(revisionFromRow);
+}
+
 async function attachmentContent(env, id, request, download = false) {
   const attachment = await requireAttachment(env, id);
   const object = await env.ATTACHMENTS.get(attachment.id);
@@ -2414,6 +2698,56 @@ async function routeApi(request, env, actor, url) {
       });
     }
     methodNotAllowed(["GET", "POST"]);
+  }
+
+  const projectContextRoute = pathname.match(/^\/api\/projects\/([^/]+)\/context(?:\/(brief))?$/);
+  if (projectContextRoute) {
+    const projectId = validateProjectId(decodePathPart(projectContextRoute[1], "Project id"));
+    if (projectContextRoute[2] === "brief") {
+      if (request.method !== "GET") methodNotAllowed(["GET"]);
+      const unknown = [...url.searchParams.keys()].filter((key) => key !== "maxChars");
+      if (unknown.length) throw new ApiError(400, "UNKNOWN_QUERY_PARAMETER", `Unknown query parameter: ${unknown[0]}`);
+      const filters = parseContextQuery(url.searchParams);
+      return json(200, { brief: buildContextBrief(projectId, await listActiveProjectContextForBrief(env, projectId), filters.maxChars) });
+    }
+    if (request.method === "GET") return json(200, await listProjectContext(env, projectId, parseContextQuery(url.searchParams)));
+    if (request.method === "POST") {
+      requireNoQuery(url, "POST /api/projects/:projectId/context");
+      const result = await createProjectContext(env, projectId, parseContextCreate(await readJson(request)), actor);
+      return json(result.replay ? 200 : 201, { entry: result.entry });
+    }
+    methodNotAllowed(["GET", "POST"]);
+  }
+
+  const contextRevisionsRoute = pathname.match(/^\/api\/context\/([^/]+)\/revisions$/);
+  if (contextRevisionsRoute) {
+    if (request.method !== "GET") methodNotAllowed(["GET"]);
+    requireNoQuery(url, "GET /api/context/:id/revisions");
+    return json(200, { revisions: await listContextRevisions(env, decodePathPart(contextRevisionsRoute[1], "Context id")) });
+  }
+
+  const contextRoute = pathname.match(/^\/api\/context\/([^/]+)(?:\/(archive|restore))?$/);
+  if (contextRoute) {
+    const id = decodePathPart(contextRoute[1], "Context id");
+    const action = contextRoute[2];
+    requireNoQuery(url, "Context routes");
+    if (!action && request.method === "GET") {
+      const entry = await getContext(env, id);
+      if (!entry) throw new ApiError(404, "CONTEXT_NOT_FOUND", `Context '${id}' does not exist`);
+      return json(200, { entry });
+    }
+    if (!action && request.method === "PATCH") return json(200, { entry: await updateProjectContext(env, id, parseContextPatch(await readJson(request)), actor) });
+    if (action && request.method === "POST") {
+      const body = await readJson(request);
+      assertPlainObject(body);
+      assertAllowedKeys(body, new Set(["version", "idempotencyKey"]));
+      const version = parseVersion(body.version);
+      const idempotencyKey = body.idempotencyKey === undefined
+        ? undefined
+        : stringField(body.idempotencyKey, "idempotencyKey", { required: true, maxLength: 256 });
+      return json(200, { entry: await archiveProjectContext(env, id, version, actor, action === "archive", idempotencyKey) });
+    }
+    methodNotAllowed(action ? ["POST"] : ["GET", "PATCH"]);
   }
 
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -2681,7 +3015,7 @@ export default {
           : json(404, { error: { code: "NOT_FOUND", message: "Resource not found" } });
       return withSecurityHeaders(response);
     } catch (error) {
-      if (error instanceof ApiError) {
+      if (error instanceof ApiError || error instanceof ContextValidationError) {
         const payload = {
           error: { code: error.code, message: error.message },
         };

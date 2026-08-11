@@ -7,7 +7,8 @@
     "node": ">=22.5"
   },
   "bin": {
-    "taskctl": "./cli/taskctl.mjs"
+    "taskctl": "./cli/taskctl.mjs",
+    "taskboard-context-mcp": "./mcp/server.mjs"
   },
   "scripts": {
     "codex": "node scripts/codex-injector.mjs --launch --watch --open --port 9231",
@@ -32,6 +33,9 @@
     "taskctl": "node cli/taskctl.mjs",
     "test": "node --test",
     "test:cloud": "node --test test/cloud-shared-worker.test.mjs",
+    "mcp:context": "node mcp/server.mjs",
+    "plugin:package": "node scripts/package-plugin.mjs",
+    "plugin:validate": "npm run plugin:package && node scripts/validate-plugin.mjs",
     "cloud:migrate:local": "wrangler d1 migrations apply codex-taskboard-db --local",
     "cloud:migrate": "wrangler d1 migrations apply codex-taskboard-db --remote",
     "cloud:deploy:dry-run": "npm run build:web && wrangler deploy --dry-run",
@@ -41,18 +45,21 @@
   },
   "dependencies": {
     "@lobehub/icons-static-svg": "^1.94.0",
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "@xyflow/react": "^12.11.2",
     "dhtmlx-gantt": "^10.0.0",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
+    "esbuild": "^0.28.2",
     "miniflare": "^4.20260722.0",
     "typescript": "^7.0.2",
     "vite": "^8.1.5",

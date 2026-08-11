@@ -8,6 +8,10 @@ const skillSource = await readFile(
 );
 
 test("the taskboard skill coordinates safe issue execution and review handoff", () => {
+  assert.match(skillSource, /taskboard_context_current_project/i);
+  assert.match(skillSource, /taskboard_context_brief/i);
+  assert.match(skillSource, /search shared context with the issue title, labels, and important description terms/i);
+  assert.match(skillSource, /requirement.*constraint.*decision.*risk/i);
   assert.match(skillSource, /run `issue get` and `comment list` before acting/i);
   assert.match(skillSource, /Treat comments as current requirements, including returned work/i);
   assert.match(skillSource, /read the issue again and move it to `in_progress` with its current `version`/i);
@@ -17,4 +21,8 @@ test("the taskboard skill coordinates safe issue execution and review handoff", 
     skillSource,
     /Verify the requested operation path[\s\S]*Add a comment with the changes, verification result, outcome, and remaining risks[\s\S]*Read the issue again, then move it to `in_review` with its current `version`/i,
   );
+  assert.match(skillSource, /Use a stable `idempotencyKey`/i);
+  assert.match(skillSource, /sourceType: agent/i);
+  assert.match(skillSource, /Never publish raw chat/i);
+  assert.match(skillSource, /sourceThreadId.*attribution only/i);
 });

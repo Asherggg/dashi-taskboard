@@ -1,0 +1,45 @@
+{
+  "name": "dashi-taskboard",
+  "version": "0.2.0",
+  "description": "Share durable project context through Codex skills and a local Taskboard MCP server. (bundled MCP runtime)",
+  "author": {
+    "name": "Dashi Taskboard contributors",
+    "url": "https://github.com/chuspeeism/dashi-taskboard"
+  },
+  "homepage": "https://github.com/chuspeeism/dashi-taskboard",
+  "repository": "https://github.com/chuspeeism/dashi-taskboard",
+  "license": "MIT",
+  "keywords": [
+    "taskboard",
+    "project-context",
+    "mcp",
+    "codex"
+  ],
+  "skills": "./skills/",
+  "mcpServers": {
+    "dashi-taskboard-context": {
+      "command": "node",
+      "args": [
+        "./mcp/server.mjs"
+      ],
+      "cwd": "./"
+    }
+  },
+  "interface": {
+    "displayName": "Dashi Taskboard",
+    "shortDescription": "Shared project context for Codex",
+    "longDescription": "Read and publish durable requirements, decisions, constraints, risks, handoffs, and summaries through the local Taskboard companion.",
+    "developerName": "Dashi Taskboard contributors",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/chuspeeism/dashi-taskboard",
+    "defaultPrompt": [
+      "Read this project's shared context before starting.",
+      "Publish the durable decisions from this task."
+    ],
+    "brandColor": "#2F6F5E"
+  }
+}

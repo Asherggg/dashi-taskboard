@@ -15,6 +15,109 @@ export type ActorType = "user" | "agent";
 export type AssigneeTarget = "current-user" | "codex-agent";
 export type IssueRelationType = "parent" | "blocks" | "blocked_by" | "related";
 
+export const CONTEXT_KINDS = [
+  "requirement",
+  "decision",
+  "constraint",
+  "fact",
+  "risk",
+  "handoff",
+  "summary",
+] as const;
+
+export const CONTEXT_SOURCE_TYPES = [
+  "manual",
+  "issue",
+  "comment",
+  "thread_summary",
+  "agent",
+] as const;
+
+export type ContextKind = (typeof CONTEXT_KINDS)[number];
+export type ContextSourceType = (typeof CONTEXT_SOURCE_TYPES)[number];
+
+export interface ContextEntry {
+  id: string;
+  projectId: string;
+  kind: ContextKind;
+  title: string;
+  body: string;
+  tags: string[];
+  sourceType: ContextSourceType;
+  sourceId: string | null;
+  sourceThreadId: string | null;
+  authorType: ActorType;
+  authorId: string;
+  authorName: string;
+  pinned: boolean;
+  archivedAt: string | null;
+  version: number;
+  idempotencyKey: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContextRevision {
+  id: string;
+  entryId: string;
+  version: number;
+  kind: ContextKind;
+  title: string;
+  body: string;
+  tags: string[];
+  authorId: string;
+  authorName: string;
+  createdAt: string;
+}
+
+export interface ContextCreateInput {
+  kind: ContextKind;
+  title: string;
+  body: string;
+  tags: string[];
+  sourceType: ContextSourceType;
+  sourceId?: string | null;
+  sourceThreadId?: string | null;
+  pinned?: boolean;
+  idempotencyKey?: string | null;
+}
+
+export interface ContextPatchInput {
+  version: number;
+  kind?: ContextKind;
+  title?: string;
+  body?: string;
+  tags?: string[];
+  sourceType?: ContextSourceType;
+  sourceId?: string | null;
+  sourceThreadId?: string | null;
+  pinned?: boolean;
+  idempotencyKey?: string | null;
+}
+
+export interface ContextListFilters {
+  query?: string;
+  kind?: ContextKind | null;
+  tag?: string | null;
+  pinned?: boolean | null;
+  archived?: "false" | "true" | "all";
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface ContextListResponse {
+  entries: ContextEntry[];
+  nextCursor: string | null;
+}
+
+export interface ContextBrief {
+  projectId: string;
+  text: string;
+  includedEntryIds: string[];
+  truncated: boolean;
+  maxChars: number;
+}
+
 export interface ActorIdentity {
   type: ActorType;
   id: string;
